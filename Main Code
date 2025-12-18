@@ -1,0 +1,711 @@
+#include <Servo.h>
+#include <Wire.h>
+#include <math.h>
+
+// =============================
+// QMC5883L DEFINES
+// =============================
+
+#define QMC_ADDRESS 0x0D   // I2C address for QMC5883L
+
+// =============================
+// PIN DEFINITIONS
+// =============================
+
+// Ultrasonic sensor
+const int ultrasonic_pin  = 6;   // Ping signal pin
+
+// Motors (continuous-rotation servos)
+const int L_Motor_pin     = 12;  // Left motor servo pin
+const int R_Motor_pin     = 13;  // Right motor servo pin
+
+// Arm servo (on pin 10)
+const int ARM_SERVO_PIN   = 10;  // Arm that pushes blocks
+
+// Plate servo pin (used only in setup as a local servo)
+const int PLATE_SERVO_PIN = 11;  // Plate drops 90° at start and then never moves
+
+// TCS3200 Color Sensor pins
+const int S0_PIN  = 3;
+const int S1_PIN  = 4;
+const int S2_PIN  = 7;
+const int S3_PIN  = 8;
+const int OUT_PIN = 2;   // Frequency output from TCS3200
+
+// =============================
+// BEHAVIOR CONSTANTS
+// =============================
+
+// Distance thresholds (cm)
+const int STOPPING_DISTANCE     = 5;   // stop & push when this close
+const int SEEKING_DISTANCE_MAX  = 40;  // max distance to consider target "found"
+const int PUSH_RESET_MARGIN     = 5;   // extra cm beyond STOPPING_DISTANCE to re-arm push
+
+// Motor speed calibration
+const int TURN_STRENGTH = 40;   // a bit slower for more accurate angle
+const int L_TURN_OFFSET = 0;
+const int R_TURN_OFFSET = 0;
+
+// Scan spin speeds
+// *** CHANGED: flip direction of sweep rotation by using +TURN_STRENGTH instead of -TURN_STRENGTH ***
+const int L_SCAN_SPEED = 1500 + TURN_STRENGTH + L_TURN_OFFSET;
+const int R_SCAN_SPEED = 1500 + TURN_STRENGTH + R_TURN_OFFSET;
+
+// Forward movement
+const int FORWARD_STRENGTH = 100;
+const int FORWARD_OFFSET   = 0;
+
+const int L_FORWARD_SPEED = 1500 - FORWARD_STRENGTH - FORWARD_OFFSET;
+const int R_FORWARD_SPEED = 1500 + FORWARD_STRENGTH + FORWARD_OFFSET;
+
+// Backward movement
+const int BACKWARD_STRENGTH = 100;
+const int L_BACKWARD_SPEED  = 1500 + BACKWARD_STRENGTH;
+const int R_BACKWARD_SPEED  = 1500 - BACKWARD_STRENGTH;
+
+// Ultrasonic time gating
+unsigned long previousMillis    = 0;
+const long     interval         = 200;  // ultrasonic update every 0.2 s
+
+// False-negative handling
+unsigned long negativeTimer     = 0;
+const long     negativeDuration = 500;  // 0.5 s of "lost" = truly lost
+
+bool isPursuing      = false;
+bool hasPushedBlock  = false;
+bool isSpinning      = false;   // true while robot is turning/rotating
+
+// Wheel stop tracking (for "stare" detection)
+bool wheelsStopped               = true;
+unsigned long wheelsStoppedSince = 0;
+const unsigned long STARE_TIME   = 1000; // 1 second of no wheel movement
+
+// =============================
+// ARM & PLATE CONSTANTS
+// =============================
+
+// Arm angles
+const int ARM_HOME_ANGLE = 170;  // resting angle
+const int ARM_PUSH_ANGLE = 10;   // push angle to sweep block
+
+// Plate angles (CHANGE THESE to tune plate positions)
+const int PLATE_START_ANGLE   = 0;   // starting angle when powered on
+const int PLATE_ROTATED_ANGLE = 90;  // angle after dropping the plate
+
+// =============================
+// COLOR ENUM & BUFFER
+// =============================
+
+enum Color {
+  COLOR_NONE,
+  COLOR_RED,
+  COLOR_BLUE
+};
+
+Color currentColor      = COLOR_NONE;
+Color lastValidColor    = COLOR_NONE;
+unsigned long lastValidColorTime  = 0;
+const unsigned long COLOR_NONE_GRACE = 500; // ms of NONE allowed before treating as off-board
+
+Color startColor = COLOR_NONE;  // color at start (RED or BLUE)
+
+// =============================
+// COMPASS / RETURN STATE
+// =============================
+
+float startHeading         = 0.0;      // heading at start
+unsigned long runStartTime = 0;        // time when behavior started
+bool   returnPhase         = false;    // true after N seconds
+const float HEADING_TOL    = 15.0;     // broaden tolerance a bit
+
+// Return-phase steps
+bool headingAligned        = false;
+bool oppositeColorReached  = false;
+bool extraDriveDone        = false;
+bool finalTurnDone         = false;
+bool missionComplete       = false;
+
+unsigned long drivePastOppositeStart = 0;
+float finalHeadingTarget   = 0.0;      // startHeading + 90° clockwise
+
+// How long before compass behavior starts
+const unsigned long COMPASS_DELAY_MS = 50000UL;  // 50,000 ms = 50 seconds
+
+// =============================
+// GLOBALS & OBJECTS
+// =============================
+
+Servo L_Motor;
+Servo R_Motor;
+Servo Arm_Servo;
+
+long current_distance = -1; // -1 means invalid reading
+
+// =============================
+// FUNCTION PROTOTYPES
+// =============================
+
+long  readDistanceCM(int pin);
+void  stopRobot();
+void  rotate360();
+void  moveForward();
+void  moveBackward();
+void  pushBlockWithArm();
+Color readColor();
+void  recoverFromEdge();
+void  turn180();
+void  markMoving();
+void  markStopped();
+
+float getHeadingDegrees();
+float normalizeAngle(float a);
+float angleDiff(float target, float current);
+void  handleReturnPhase();
+Color oppositeColor(Color c);
+
+// =============================
+// SETUP
+// =============================
+
+void setup() {
+  // I2C for compass
+  Wire.begin();
+
+  // Initialize QMC5883L: continuous mode, 200Hz, 2G range, OSR 512
+  Wire.beginTransmission(QMC_ADDRESS);
+  Wire.write(0x09);       // Control register 1
+  Wire.write(0x1D);       // 0b00011101: OSR=512, RNG=2G, ODR=200Hz, CONTINUOUS
+  Wire.endTransmission();
+
+  // Attach servos (drive + arm)
+  L_Motor.attach(L_Motor_pin);
+  R_Motor.attach(R_Motor_pin);
+  Arm_Servo.attach(ARM_SERVO_PIN);
+
+  // Plate servo used only here as a local object to save RAM
+  {
+    Servo plate;
+    plate.attach(PLATE_SERVO_PIN);
+    plate.write(PLATE_START_ANGLE);
+    delay(300);
+    plate.write(PLATE_ROTATED_ANGLE);  // drop the plate
+    delay(300);
+    plate.detach();
+  }
+
+  // Arm to known starting angle
+  Arm_Servo.write(ARM_HOME_ANGLE);
+  delay(400);
+
+  // TCS3200 pin setup
+  pinMode(S0_PIN, OUTPUT);
+  pinMode(S1_PIN, OUTPUT);
+  pinMode(S2_PIN, OUTPUT);
+  pinMode(S3_PIN, OUTPUT);
+  pinMode(OUT_PIN, INPUT);
+
+  // Set TCS3200 to 100% frequency scaling
+  digitalWrite(S0_PIN, HIGH);
+  digitalWrite(S1_PIN, HIGH);
+
+  // Initial color (for buffer + startColor)
+  startColor         = readColor();
+  currentColor       = startColor;
+  lastValidColor     = startColor;
+  lastValidColorTime = millis();
+
+  // Measure start heading (simple average)
+  float sumHeading = 0.0;
+  const int samples = 5;
+  for (int i = 0; i < samples; i++) {
+    sumHeading += getHeadingDegrees();
+    delay(100);
+  }
+  startHeading = normalizeAngle(sumHeading / samples);
+
+  // 2-second delay after reset/power before the system starts
+  delay(2000);
+
+  runStartTime = millis();
+  stopRobot();
+}
+
+// =============================
+// MAIN LOOP
+// =============================
+
+void loop() {
+  unsigned long currentMillis = millis();
+
+  // If mission finished, just stay stopped
+  if (missionComplete) {
+    stopRobot();
+    return;
+  }
+
+  // ---- 50s logic: decide based on color at that moment ----
+  if (!returnPhase && (currentMillis - runStartTime >= COMPASS_DELAY_MS)) {
+    Color cNow = readColor();
+
+    // If we started on a color and we're already on the opposite color at 50s,
+    // stop there forever.
+    if (startColor != COLOR_NONE && cNow == oppositeColor(startColor)) {
+      stopRobot();
+      missionComplete = true;
+      return;
+    }
+
+    // Otherwise, enter return phase (compass-based behavior)
+    returnPhase = true;
+    isPursuing  = false;
+    stopRobot();
+  }
+
+  // If we're in return phase, ignore normal behavior and run return FSM
+  if (returnPhase) {
+    handleReturnPhase();
+    return;
+  }
+
+  // ---------- NORMAL RUN (before compass phase) ----------
+
+  // 0) COLOR UPDATE WITH BUFFER
+  Color rawColor = readColor();
+  unsigned long now = currentMillis;
+
+  // Update last valid color if solid color detected
+  if (rawColor == COLOR_RED || rawColor == COLOR_BLUE) {
+    currentColor       = rawColor;
+    lastValidColor     = rawColor;
+    lastValidColorTime = now;
+  } else {
+    // rawColor == COLOR_NONE
+    if ((now - lastValidColorTime < COLOR_NONE_GRACE) && lastValidColor != COLOR_NONE) {
+      // Within grace period → stick with last valid color
+      currentColor = lastValidColor;
+    } else {
+      // Truly NONE
+      currentColor = COLOR_NONE;
+    }
+  }
+
+  // EDGE CHECK:
+  // Only trigger edge recovery if we are NOT currently spinning.
+  if (!isSpinning && currentColor == COLOR_NONE) {
+    recoverFromEdge();
+    return;
+  }
+
+  // 1) Time-gated ultrasonic reading for main logic
+  if (currentMillis - previousMillis >= interval) {
+    previousMillis = currentMillis;
+    current_distance = readDistanceCM(ultrasonic_pin);
+  }
+
+  // 1.5) BACKUP: if we've been stopped for >1s, force arm push (regardless of distance)
+  if (!returnPhase && wheelsStopped &&
+      (currentMillis - wheelsStoppedSince >= STARE_TIME) &&
+      !hasPushedBlock) {
+
+    pushBlockWithArm();
+    hasPushedBlock = true;
+  }
+
+  // PRIORITY 1: Very close → stop & push (primary logic)
+  if (current_distance != -1 && current_distance <= STOPPING_DISTANCE) {
+    stopRobot();
+    isPursuing = false;
+
+    if (!hasPushedBlock) {
+      pushBlockWithArm();
+      hasPushedBlock = true;
+    }
+  }
+
+  // PRIORITY 2: In seeking range → pursue
+  else if (current_distance > STOPPING_DISTANCE && current_distance <= SEEKING_DISTANCE_MAX) {
+    negativeTimer = 0;
+    isPursuing    = true;
+    moveForward();
+  }
+
+  // PRIORITY 3: Lost or too far → scan
+  else if (current_distance > SEEKING_DISTANCE_MAX || current_distance == -1) {
+    if (isPursuing) {
+      if (negativeTimer == 0) {
+        negativeTimer = currentMillis;
+      }
+
+      if (currentMillis - negativeTimer >= negativeDuration) {
+        isPursuing    = false;
+        negativeTimer = 0;
+      } else {
+        moveForward();
+        return;
+      }
+    }
+
+    rotate360();
+  }
+
+  // Reset push flag when object clearly moved away
+  if (current_distance == -1 ||
+      current_distance > STOPPING_DISTANCE + PUSH_RESET_MARGIN) {
+    hasPushedBlock = false;
+  }
+}
+
+// =============================
+// MOTOR CONTROL FUNCTIONS
+// =============================
+
+void markMoving() {
+  if (wheelsStopped) {
+    wheelsStopped = false;
+    // Re-arm the backup kick each time we start moving again
+    hasPushedBlock = false;
+  }
+}
+
+void markStopped() {
+  if (!wheelsStopped) {
+    wheelsStopped = true;
+    wheelsStoppedSince = millis();
+  }
+}
+
+void stopRobot() {
+  L_Motor.writeMicroseconds(1500);
+  R_Motor.writeMicroseconds(1500);
+  markStopped();
+  delay(50);
+}
+
+void moveForward() {
+  L_Motor.writeMicroseconds(L_FORWARD_SPEED);
+  R_Motor.writeMicroseconds(R_FORWARD_SPEED);
+  markMoving();
+}
+
+void moveBackward() {
+  L_Motor.writeMicroseconds(L_BACKWARD_SPEED);
+  R_Motor.writeMicroseconds(R_BACKWARD_SPEED);
+  markMoving();
+}
+
+// rotate360 with explicit search and lock-on
+void rotate360() {
+  isSpinning = true;  // disable edge recovery while spinning
+
+  // Start spinning (direction flipped by new L_SCAN_SPEED/R_SCAN_SPEED)
+  L_Motor.writeMicroseconds(L_SCAN_SPEED);
+  R_Motor.writeMicroseconds(R_SCAN_SPEED);
+  markMoving();
+
+  bool foundTarget = false;
+  unsigned long start = millis();
+  const unsigned long maxSpinTime = 3000; // ms, tune for ~1 full spin
+
+  while (millis() - start < maxSpinTime) {
+    long d = readDistanceCM(ultrasonic_pin);
+    current_distance = d; // update global
+
+    if (d != -1 && d <= SEEKING_DISTANCE_MAX) {
+      foundTarget = true;
+      break;
+    }
+
+    delay(100); // small delay for motion and stable readings
+  }
+
+  stopRobot();
+  isSpinning = false;
+
+  if (foundTarget) {
+    isPursuing = true;
+  }
+}
+
+void turn180() {
+  unsigned long start = millis();
+
+  isSpinning = true;  // disable edge recovery while spinning
+
+  // Use same sweep direction (also flipped)
+  L_Motor.writeMicroseconds(L_SCAN_SPEED);
+  R_Motor.writeMicroseconds(L_SCAN_SPEED);
+  markMoving();
+
+  // Tune this time so the robot turns ~180°
+  while (millis() - start < 800) {
+    // spinning...
+  }
+
+  stopRobot();
+  isSpinning = false;
+}
+
+// =============================
+// EDGE RECOVERY BEHAVIOR
+// =============================
+
+void recoverFromEdge() {
+  unsigned long colorStableStart = 0;
+
+  while (true) {
+    Color c = readColor();
+
+    if (c == COLOR_NONE) {
+      // Still off board → reset timer, keep reversing
+      colorStableStart = 0;
+      moveBackward();
+    } else {
+      // On some color (red or blue)
+      if (colorStableStart == 0) {
+        colorStableStart = millis();
+      }
+
+      if (millis() - colorStableStart >= 1000) {
+        stopRobot();
+        break;
+      }
+
+      moveBackward();
+    }
+
+    delay(50);
+  }
+
+  // Once safely back on board: turn 180 and resume
+  turn180();
+}
+
+// =============================
+// ARM CONTROL (SLOWER PUSH)
+// =============================
+
+void pushBlockWithArm() {
+  int stepDelay = 20;  // ms between small angle steps (bigger = slower)
+  
+  // Move slowly from home -> push
+  for (int pos = ARM_HOME_ANGLE; pos <= ARM_PUSH_ANGLE; pos++) {
+    Arm_Servo.write(pos);
+    delay(stepDelay);
+  }
+
+  // Optional: tiny pause at full push (or set to 0 if you don't want it)
+  delay(50);
+
+  // Move slowly from push -> home
+  for (int pos = ARM_PUSH_ANGLE; pos >= ARM_HOME_ANGLE; pos--) {
+    Arm_Servo.write(pos);
+    delay(stepDelay);
+  }
+}
+
+
+// =============================
+// ULTRASONIC SENSOR
+// =============================
+
+long readDistanceCM(int pin) {
+  pinMode(pin, OUTPUT);
+  digitalWrite(pin, LOW);
+  delayMicroseconds(2);
+  digitalWrite(pin, HIGH);
+  delayMicroseconds(5);
+  digitalWrite(pin, LOW);
+
+  pinMode(pin, INPUT);
+  long duration = pulseIn(pin, HIGH, 30000); // 30 ms timeout
+
+  if (duration == 0) {
+    return -1; // no echo
+  }
+
+  long distance_cm = duration / 58;
+
+  if (distance_cm <= 0 || distance_cm > 400) {
+    return -1;
+  }
+
+  return distance_cm;
+}
+
+// =============================
+// COLOR SENSOR (TCS3200) – RATIO BASED
+// =============================
+
+Color readColor() {
+  unsigned long r, g, b;
+
+  // --- Measure RED channel ---
+  digitalWrite(S2_PIN, LOW);
+  digitalWrite(S3_PIN, LOW);
+  delay(20);
+  r = pulseIn(OUT_PIN, LOW, 20000);  // 20 ms timeout
+
+  // --- Measure BLUE channel ---
+  digitalWrite(S2_PIN, LOW);
+  digitalWrite(S3_PIN, HIGH);
+  delay(20);
+  b = pulseIn(OUT_PIN, LOW, 20000);
+
+  // --- Measure GREEN channel ---
+  digitalWrite(S2_PIN, HIGH);
+  digitalWrite(S3_PIN, HIGH);
+  delay(20);
+  g = pulseIn(OUT_PIN, LOW, 20000);
+
+  if (r == 0 || b == 0) {
+    return COLOR_NONE;
+  }
+
+  // Smaller pulse = MORE of that color.
+  bool looksRed  = (10 * r < 7 * b) && (10 * r < 9 * g);
+  bool looksBlue = (10 * b < 7 * r) && (10 * b < 9 * g);
+
+  if (looksRed && !looksBlue)  return COLOR_RED;
+  if (looksBlue && !looksRed)  return COLOR_BLUE;
+  return COLOR_NONE;
+}
+
+// =============================
+// COMPASS / HEADING FUNCTIONS
+// =============================
+
+float normalizeAngle(float a) {
+  while (a < 0)   a += 360.0;
+  while (a >=360) a -= 360.0;
+  return a;
+}
+
+// Flip heading by 180° so robot forward matches compass
+float getHeadingDegrees() {
+  int16_t x = 0, y = 0, z = 0;
+
+  // Start reading at X LSB
+  Wire.beginTransmission(QMC_ADDRESS);
+  Wire.write(0x00);
+  Wire.endTransmission();
+
+  Wire.requestFrom(QMC_ADDRESS, 6);
+  if (Wire.available() >= 6) {
+    uint8_t xL = Wire.read();
+    uint8_t xH = Wire.read();
+    uint8_t zL = Wire.read();
+    uint8_t zH = Wire.read();
+    uint8_t yL = Wire.read();
+    uint8_t yH = Wire.read();
+
+    x = (int16_t)(xH << 8 | xL);
+    z = (int16_t)(zH << 8 | zL);
+    y = (int16_t)(yH << 8 | yL);
+  }
+
+  float heading = atan2((float)y, (float)x);
+  if (heading < 0) heading += 2.0 * PI;
+
+  float headingDeg = heading * 180.0 / PI;
+  // flip by 180°
+  headingDeg += 180.0;
+  return normalizeAngle(headingDeg);
+}
+
+// Smallest signed difference in [-180, 180]
+float angleDiff(float target, float current) {
+  float diff = target - current;
+  while (diff < -180.0) diff += 360.0;
+  while (diff >  180.0) diff -= 360.0;
+  return diff;
+}
+
+// Opposite color helper (RED ↔ BLUE)
+Color oppositeColor(Color c) {
+  if (c == COLOR_RED)  return COLOR_BLUE;
+  if (c == COLOR_BLUE) return COLOR_RED;
+  return COLOR_NONE;
+}
+
+// =============================
+// RETURN PHASE HANDLER
+// =============================
+
+void handleReturnPhase() {
+  // 1) Align back to starting heading
+  if (!headingAligned) {
+    float heading = normalizeAngle(getHeadingDegrees());
+    float diff    = angleDiff(startHeading, heading);
+    float adiff   = fabs(diff);
+
+    if (adiff > HEADING_TOL) {
+      // Turn toward the startHeading
+      if (diff > 0) {
+        // direction uses new L_SCAN_SPEED/R_SCAN_SPEED (flipped from previous version)
+        L_Motor.writeMicroseconds(L_SCAN_SPEED);
+        R_Motor.writeMicroseconds(L_SCAN_SPEED);
+      } else {
+        L_Motor.writeMicroseconds(R_SCAN_SPEED);
+        R_Motor.writeMicroseconds(R_SCAN_SPEED);
+      }
+      markMoving();
+      return;
+    } else {
+      stopRobot();
+      headingAligned = true;
+      // Set final heading target for 90° clockwise later
+      finalHeadingTarget = normalizeAngle(startHeading + 90.0);
+      return;
+    }
+  }
+
+  // 2) Drive straight until opposite color is seen
+  if (!oppositeColorReached) {
+    moveForward();
+    Color c = readColor();
+    if (c != COLOR_NONE && startColor != COLOR_NONE && c == oppositeColor(startColor)) {
+      oppositeColorReached   = true;
+      drivePastOppositeStart = millis();
+    }
+    return;
+  }
+
+  // 3) After seeing opposite color, drive 1 more second
+  if (!extraDriveDone) {
+    if (millis() - drivePastOppositeStart < 1000UL) {
+      moveForward();
+      return;
+    } else {
+      extraDriveDone = true;
+      stopRobot();
+    }
+  }
+
+  // 4) Rotate 90° clockwise from start heading, then stop forever
+  if (!finalTurnDone) {
+    float heading = normalizeAngle(getHeadingDegrees());
+    float diff    = angleDiff(finalHeadingTarget, heading);
+    float adiff   = fabs(diff);
+
+    if (adiff > HEADING_TOL) {
+      // Turn toward finalHeadingTarget
+      if (diff > 0) {
+        L_Motor.writeMicroseconds(L_SCAN_SPEED);
+        R_Motor.writeMicroseconds(L_SCAN_SPEED);
+      } else {
+        L_Motor.writeMicroseconds(R_SCAN_SPEED);
+        R_Motor.writeMicroseconds(R_SCAN_SPEED);
+      }
+      markMoving();
+      return;
+    } else {
+      stopRobot();
+      finalTurnDone   = true;
+      missionComplete = true;
+      return;
+    }
+  }
+
+  // Safety: if we get here, ensure stopped
+  stopRobot();
+}
